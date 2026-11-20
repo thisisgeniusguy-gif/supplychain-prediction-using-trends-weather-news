@@ -1,0 +1,17 @@
+# Tested 2026-11-20 with Python 3.13, torch 2.15, pandas 3.0.6
+pytorch-forecasting==1.8.0
+lightning>=2.5,<2.7
+torch>=2.2
+xgboost>=2.0          # 2.0+ needed for reg:quantileerror (multi-quantile)
+pandas>=2.1
+numpy>=1.26
+scipy>=1.11
+matplotlib>=3.8
+pyarrow>=14
+requests>=2.31
+xlrd>=2.0             # reads the daily GPR .xls file
+holidays>=0.50        # offline fallback for Nager.Date (also covers India: country="IN")
+# optional: GDELT via BigQuery instead of raw files
+# google-cloud-bigquery>=3.11
+# google-cloud-bigquery-storage
+kaggle>=1.7.4

@@ -1,0 +1,231 @@
+"""TFT variants (ablation grid) and baselines.
+
+Variant -> which registry groups enter the model, and in which role.
+`tft_full_oracle_weather` moves OBSERVED weather into the decoder: it is an
+upper bound on the value of a perfect weather forecast, never a deployable model.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from .config import Config
+from .features import FEATURE_REGISTRY, KNOWN_CATEGORICALS, STATIC_CATEGORICALS
+
+VARIANT_GROUPS = {
+    "tft_calendar": ["calendar", "history"],
+    "tft_weather": ["calendar", "history", "weather"],
+    "tft_weather_news": ["calendar", "history", "weather", "news"],
+    "tft_full": ["calendar", "history", "weather", "news", "anomaly"],
+    "tft_full_oracle_weather": ["calendar", "history", "weather", "news", "anomaly"],
+}
+ORACLE_TO_KNOWN = ["wx_obs_tmean", "wx_obs_tmax", "wx_obs_precip", "wx_obs_snow", "anom_tmean",
+                   "anom_tmax", "anom_precip", "heatwave_flag", "coldsnap_flag",
+                   "heavy_rain_flag", "wx_mult_obs"]
+
+
+def variant_features(variant: str, df: pd.DataFrame) -> tuple[list[str], list[str]]:
+    groups = VARIANT_GROUPS[variant]
+    known = [f for f, (g, r, *_ ) in FEATURE_REGISTRY.items()
+             if g in groups and r == "known" and f in df]
+    unknown = [f for f, (g, r, *_ ) in FEATURE_REGISTRY.items()
+               if g in groups and r == "unknown" and f in df]
+    if variant.endswith("oracle_weather"):
+        moved = [f for f in ORACLE_TO_KNOWN if f in unknown]
+        unknown = [f for f in unknown if f not in moved]
+        known = known + moved
+    # drop constant columns (e.g. a source switched off) - they carry no signal
+    known = [f for f in known if df[f].nunique() > 1]
+    unknown = [f for f in unknown if df[f].nunique() > 1]
+    return known, unknown
+
+
+# --------------------------------------------------------------------------
+# TFT
+# --------------------------------------------------------------------------
+def make_datasets(df: pd.DataFrame, split: dict, cfg: Config, variant: str):
+    from pytorch_forecasting import TimeSeriesDataSet
+    from pytorch_forecasting.data import GroupNormalizer
+
+    known, unknown = variant_features(variant, df)
+    H = cfg.prediction_length
+    training = TimeSeriesDataSet(
+        df[df["time_idx"] <= split["train_cut"]],
+        time_idx="time_idx",
+        target="sales",
+        group_ids=["id"],
+        min_encoder_length=cfg.encoder_length // 2,
+        max_encoder_length=cfg.encoder_length,
+        min_prediction_length=H,
+        max_prediction_length=H,
+        static_categoricals=STATIC_CATEGORICALS,
+        time_varying_known_categoricals=KNOWN_CATEGORICALS,
+        time_varying_known_reals=["time_idx"] + known,
+        time_varying_unknown_reals=["sales"] + unknown,
+        target_normalizer=GroupNormalizer(groups=["id"], transformation="softplus"),
+        add_relative_time_idx=True,
+        add_target_scales=True,
+        add_encoder_length=True,
+        allow_missing_timesteps=True,
+    )
+    # validation: one window per series whose decoder is (train_cut, val_cut]
+    validation = TimeSeriesDataSet.from_dataset(
+        training, df[df["time_idx"] <= split["val_cut"]], predict=True, stop_randomization=True)
+    # test: one window per series whose decoder is (val_cut, max_idx]
+    test = TimeSeriesDataSet.from_dataset(training, df, predict=True, stop_randomization=True)
+    return training, validation, test, known, unknown
+
+
+def train_tft(df, split, cfg: Config, variant: str, out_dir: Path):
+    import lightning.pytorch as pl
+    from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
+    from lightning.pytorch.loggers import CSVLogger
+    from pytorch_forecasting import QuantileLoss, TemporalFusionTransformer
+
+    pl.seed_everything(cfg.seed, workers=True)
+    training, validation, test, known, unknown = make_datasets(df, split, cfg, variant)
+    print(f"  {variant}: {len(known)} known reals, {len(unknown)} unknown reals, "
+          f"{len(training):,} training windows")
+
+    train_dl = training.to_dataloader(train=True, batch_size=cfg.batch_size, num_workers=0)
+    val_dl = validation.to_dataloader(train=False, batch_size=cfg.batch_size * 4, num_workers=0)
+    test_dl = test.to_dataloader(train=False, batch_size=cfg.batch_size * 4, num_workers=0)
+
+    tft = TemporalFusionTransformer.from_dataset(
+        training,
+        learning_rate=cfg.learning_rate,
+        hidden_size=cfg.hidden_size,
+        attention_head_size=cfg.attention_heads,
+        dropout=cfg.dropout,
+        hidden_continuous_size=cfg.hidden_continuous_size,
+        loss=QuantileLoss(quantiles=list(cfg.quantiles)),
+        log_interval=-1,
+        reduce_on_plateau_patience=2,
+    )
+    import shutil
+    shutil.rmtree(out_dir / "checkpoints" / variant, ignore_errors=True)   # no stale "best" from old runs
+    ckpt = ModelCheckpoint(dirpath=out_dir / "checkpoints" / variant, monitor="val_loss",
+                           mode="min", save_top_k=1, filename="best")
+    trainer = pl.Trainer(
+        max_epochs=cfg.max_epochs,
+        accelerator="auto",
+        gradient_clip_val=0.1,
+        limit_train_batches=cfg.limit_train_batches,
+        callbacks=[EarlyStopping(monitor="val_loss", patience=cfg.early_stop_patience, mode="min"),
+                   ckpt],
+        logger=CSVLogger(out_dir / "logs", name=variant),
+        enable_model_summary=False,
+        log_every_n_steps=10,
+        deterministic=False,
+    )
+    trainer.fit(tft, train_dataloaders=train_dl, val_dataloaders=val_dl)
+
+    best = tft
+    if ckpt.best_model_path:
+        try:
+            best = TemporalFusionTransformer.load_from_checkpoint(ckpt.best_model_path)
+        except Exception as e:     # Lightning >=2.6 weights_only quirks: fall back to last epoch
+            print(f"  (checkpoint reload failed: {e}; using final weights)")
+
+    pred = best.predict(test_dl, mode="quantiles", return_index=True, return_y=True,
+                        trainer_kwargs=dict(accelerator="auto", logger=False,
+                                            enable_progress_bar=False))
+    q = pred.output.detach().cpu().numpy()                 # (n_series, H, n_quantiles)
+    y = pred.y[0].detach().cpu().numpy()                   # (n_series, H)
+    idx = pred.index.reset_index(drop=True)
+    preds = _to_long(idx, q, y, df, cfg)
+    return best, test_dl, preds, {"known": known, "unknown": unknown,
+                                  "epochs_run": trainer.current_epoch}
+
+
+def _to_long(idx: pd.DataFrame, q: np.ndarray, y: np.ndarray, df: pd.DataFrame,
+             cfg: Config) -> pd.DataFrame:
+    H = q.shape[1]
+    lead = np.tile(np.arange(1, H + 1), len(idx))
+    out = pd.DataFrame({
+        "id": np.repeat(idx["id"].to_numpy(), H),
+        "time_idx": np.repeat(idx["time_idx"].to_numpy(), H) + lead - 1,
+        "lead": lead,
+        "actual": y.reshape(-1),
+        "q10": q[..., 0].reshape(-1),
+        "q50": q[..., q.shape[2] // 2].reshape(-1),
+        "q90": q[..., -1].reshape(-1),
+    })
+    for c in ("q10", "q50", "q90"):
+        out[c] = out[c].clip(lower=0)
+    return out
+
+
+def variable_importance(model, test_dl) -> pd.DataFrame:
+    raw = model.predict(test_dl, mode="raw", return_x=True,
+                        trainer_kwargs=dict(accelerator="auto", logger=False,
+                                            enable_progress_bar=False))
+    interp = model.interpret_output(raw.output, reduction="sum")
+    rows = []
+    for part, names in (("static", model.static_variables),
+                        ("encoder", model.encoder_variables),
+                        ("decoder", model.decoder_variables)):
+        w = interp[f"{part}_variables"].detach().cpu().numpy()
+        w = 100 * w / w.sum()
+        rows += [{"part": part, "variable": n, "importance_pct": float(v)}
+                 for n, v in zip(names, w)]
+    return pd.DataFrame(rows).sort_values(["part", "importance_pct"], ascending=[True, False])
+
+
+# --------------------------------------------------------------------------
+# Baselines
+# --------------------------------------------------------------------------
+def seasonal_naive(df: pd.DataFrame, split: dict, cfg: Config) -> pd.DataFrame:
+    """Repeat the last observed week. Quantiles from the series' own training-window
+    weekly-naive residuals (empirical 10th / 90th percentiles)."""
+    H, o = cfg.prediction_length, split["val_cut"]
+    rows = []
+    for sid, g in df.groupby("id"):
+        s = g.set_index("time_idx")["sales"]
+        last_week = s.loc[o - 6:o].to_numpy()
+        point = np.resize(last_week, H)
+        tr = s.loc[:split["train_cut"]]
+        resid = (tr - tr.shift(7)).dropna().to_numpy()
+        lo, hi = np.percentile(resid, [10, 90]) if len(resid) else (0, 0)
+        actual = s.loc[o + 1:o + H].to_numpy()
+        rows.append(pd.DataFrame({"id": sid, "time_idx": np.arange(o + 1, o + H + 1),
+                                  "lead": np.arange(1, H + 1), "actual": actual,
+                                  "q10": np.clip(point + lo, 0, None), "q50": point,
+                                  "q90": np.clip(point + hi, 0, None)}))
+    return pd.concat(rows, ignore_index=True)
+
+
+def xgboost_direct(df: pd.DataFrame, split: dict, cfg: Config) -> pd.DataFrame:
+    """Direct multi-horizon XGBoost with quantile objective.
+    Only lags >= horizon are used, so every feature is known at the origin."""
+    from xgboost import XGBRegressor
+
+    H = cfg.prediction_length
+    d = df.sort_values(["id", "time_idx"]).copy()
+    g = d.groupby("id")["sales"]
+    lag_cols = []
+    for L in (H, H + 7, H + 14, 2 * H):
+        d[f"lag_{L}"] = g.shift(L); lag_cols.append(f"lag_{L}")
+    d["lagroll7"] = g.transform(lambda s: s.shift(H).rolling(7, min_periods=1).mean())
+    d["lagroll28"] = g.transform(lambda s: s.shift(H).rolling(28, min_periods=1).mean())
+    for c in ("item_id", "store_id", "cat_id", "dept_id"):
+        d[c + "_code"] = d[c].astype("category").cat.codes
+    X_cols = lag_cols + ["lagroll7", "lagroll28", "dow", "dom", "month", "weekofyear", "snap",
+                         "log_price", "price_rel_28", "item_id_code", "store_id_code",
+                         "cat_id_code", "dept_id_code"]
+    X_cols = [c for c in X_cols if c in d]
+    tr = d[(d["time_idx"] <= split["train_cut"]) & d[lag_cols[-1]].notna()]
+    te = d[d["time_idx"] > split["val_cut"]]
+
+    model = XGBRegressor(objective="reg:quantileerror", quantile_alpha=np.array(cfg.quantiles),
+                         n_estimators=500, max_depth=7, learning_rate=0.05, subsample=0.8,
+                         colsample_bytree=0.8, tree_method="hist", random_state=cfg.seed, n_jobs=-1)
+    model.fit(tr[X_cols], tr["sales"])
+    q = np.clip(model.predict(te[X_cols]), 0, None)
+    q.sort(axis=1)                                          # prevent quantile crossing
+    return pd.DataFrame({"id": te["id"].to_numpy(), "time_idx": te["time_idx"].to_numpy(),
+                         "lead": te["time_idx"].to_numpy() - split["val_cut"],
+                         "actual": te["sales"].to_numpy(),
+                         "q10": q[:, 0], "q50": q[:, len(cfg.quantiles) // 2], "q90": q[:, -1]})
