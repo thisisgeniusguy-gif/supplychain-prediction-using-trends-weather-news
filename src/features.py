@@ -1,4 +1,12 @@
-"""Build the master feature table: one row per (item-store series, date).
+"""Build the feature tables: one row per (item-store series, date).
+
+V3 structure
+  build_base_table()  -> sales + external signals + calendar/history features +
+                         corroboration gate. Nothing in it is fitted to data.
+  make_origins()      -> the rolling, non-overlapping forecast origins.
+  attach_helpers()    -> per-origin XGBoost weather elasticity and LSTM anomaly
+                         features, fitted on that origin's training window only,
+                         with an audit record of the latest date each one saw.
 
 Every feature is registered in FEATURE_REGISTRY with:
   - the source it comes from
@@ -194,13 +202,14 @@ def _external_synthetic(cfg: Config, states: list[str], dates: pd.DatetimeIndex)
 
 
 # --------------------------------------------------------------------------
-# Derived models (fit on the training window ONLY)
+# Derived models (fit on the training window ONLY) -- each returns an audit dict
 # --------------------------------------------------------------------------
-def _weather_multiplier(df: pd.DataFrame, train_end: pd.Timestamp, seed: int) -> pd.DataFrame:
-    """XGBoost weather-elasticity: predicts the log-ratio of state x category demand
+def _weather_multiplier(df: pd.DataFrame, train_end: pd.Timestamp, seed: int
+                        ) -> tuple[pd.DataFrame, dict]:
+    """XGBoost weather elasticity: predicts the log-ratio of state x category demand
     to its own trailing 28-day mean from weather + calendar. Fit on the training
     window only, then scored twice: with observed weather (encoder feature) and with
-    climatology / zero anomaly (decoder feature)."""
+    anomalies set to zero (climatology-consistent decoder feature)."""
     from xgboost import XGBRegressor
 
     agg = (df.groupby(["state_id", "cat_id", "date"], as_index=False)
@@ -230,23 +239,25 @@ def _weather_multiplier(df: pd.DataFrame, train_end: pd.Timestamp, seed: int) ->
         if c in clim_X:
             clim_X[c] = 0.0
     agg["wx_mult_clim"] = model.predict(clim_X.fillna(0))
-    return agg[["state_id", "cat_id", "date", "wx_mult_obs", "wx_mult_clim"]]
+    audit = {"xgb_elasticity_last_training_date": str(train["date"].max().date()),
+             "xgb_elasticity_training_rows": int(len(train))}
+    return agg[["state_id", "cat_id", "date", "wx_mult_obs", "wx_mult_clim"]], audit
 
 
 def _lstm_anomaly(df: pd.DataFrame, train_end: pd.Timestamp, seed: int,
-                  window: int = 28, epochs: int = 12) -> pd.DataFrame:
+                  window: int = 28, epochs: int = 12) -> tuple[pd.DataFrame, dict]:
     """Causal LSTM autoencoder on store x dept daily log-sales.
 
     For each day t the model reconstructs the window [t-27, t]; the error at the
-    last position is the anomaly score (no future data used). Scores are z-scored
-    against the training-window error distribution; flag = z > 3.
+    last position is the anomaly score (no future data used). Scaling statistics,
+    training windows and the error standardisation all use the training window only.
     """
     import torch
     from torch import nn
 
     torch.manual_seed(seed)
     agg = (df.groupby(["store_id", "dept_id", "date"], as_index=False)["sales"].sum()
-             .sort_values(["store_id", "dept_id", "date"]))
+             .sort_values(["store_id", "dept_id", "date"]).reset_index(drop=True))
     agg["ls"] = np.log1p(agg["sales"])
 
     class AE(nn.Module):
@@ -262,18 +273,20 @@ def _lstm_anomaly(df: pd.DataFrame, train_end: pd.Timestamp, seed: int,
             y, _ = self.dec(z)
             return self.out(y)
 
-    series, windows = {}, []
+    series, windows, last_window_end = {}, [], pd.Timestamp.min
     for key, g in agg.groupby(["store_id", "dept_id"]):
         v = g["ls"].to_numpy(dtype=np.float32)
-        tr_mask = g["date"].to_numpy() <= np.datetime64(train_end)
+        d = g["date"].to_numpy()
+        tr_mask = d <= np.datetime64(train_end)
         mu, sd = v[tr_mask].mean(), v[tr_mask].std() + 1e-6      # train-window scaling only
         z = (v - mu) / sd
-        series[key] = (g.index.to_numpy(), g["date"].to_numpy(), z)
-        n_train = int((g["date"] <= train_end).sum())
+        series[key] = (g.index.to_numpy(), d, z)
+        n_train = int(tr_mask.sum())
         for i in range(window, n_train + 1, 3):
             windows.append(z[i - window:i])
+            last_window_end = max(last_window_end, pd.Timestamp(d[i - 1]))
     X = torch.tensor(np.stack(windows))[..., None]
-    model, opt = AE(), None
+    model = AE()
     opt = torch.optim.Adam(model.parameters(), lr=3e-3)
     for _ in range(epochs):
         perm = torch.randperm(len(X))
@@ -286,7 +299,7 @@ def _lstm_anomaly(df: pd.DataFrame, train_end: pd.Timestamp, seed: int,
     model.eval()
     with torch.no_grad():
         for key, (idx, dates, z) in series.items():
-            W = np.stack([z[max(0, i - window + 1):i + 1] if i >= window - 1
+            W = np.stack([z[i - window + 1:i + 1] if i >= window - 1
                           else np.pad(z[:i + 1], (window - i - 1, 0), mode="edge")
                           for i in range(len(z))])
             Wt = torch.tensor(W, dtype=torch.float32)[..., None]
@@ -294,23 +307,38 @@ def _lstm_anomaly(df: pd.DataFrame, train_end: pd.Timestamp, seed: int,
             tr = dates <= np.datetime64(train_end)
             agg.loc[idx, "anomaly_score"] = (err - err[tr].mean()) / (err[tr].std() + 1e-6)
     agg["anomaly_flag"] = (agg["anomaly_score"] > 3).astype(int)
-    return agg[["store_id", "dept_id", "date", "anomaly_score", "anomaly_flag"]]
+    audit = {"lstm_last_training_window_end": str(last_window_end.date()),
+             "lstm_training_windows": int(len(X)),
+             "lstm_scaling_and_error_stats_until": str(pd.Timestamp(train_end).date())}
+    return agg[["store_id", "dept_id", "date", "anomaly_score", "anomaly_flag"]], audit
+
+
+def _hygiene(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
+    """TFT does not accept NaN. Forward-fill within series, then zero.
+    No backward fill: V2 used ffill().bfill(), which could pull later values
+    into earlier rows. Remaining NaNs are only warm-up rows at series starts."""
+    cols = [c for c in cols if c in df]
+    df[cols] = df[cols].astype(float).replace([np.inf, -np.inf], np.nan)
+    df[cols] = df.groupby("id")[cols].ffill().fillna(0.0)
+    return df
 
 
 # --------------------------------------------------------------------------
-# Master table
+# Base table, origins, per-origin helpers
 # --------------------------------------------------------------------------
-def build_master_table(cfg: Config) -> tuple[pd.DataFrame, dict]:
-    print("[1/4] Loading sales")
-    sales = m5.synthetic_m5(cfg) if cfg.smoke_test else m5.load_m5(cfg)
+def build_base_table(cfg: Config) -> tuple[pd.DataFrame, list[dict], dict]:
+    print("[1/3] Loading sales (item selection on training days only)")
+    sales, sel_audit = m5.synthetic_m5(cfg) if cfg.smoke_test else m5.load_m5(cfg)
+    print(f"  selected {sel_audit['items_selected']} series; "
+          f"{sel_audit['items_changed_by_fix']} differ from a full-period ranking")
     dates = pd.DatetimeIndex(sorted(sales["date"].unique()))
     states = sorted(sales["state_id"].unique())
 
-    print("[2/4] Fetching external signals")
+    print("[2/3] Fetching external signals")
     ext = (_external_synthetic if cfg.smoke_test else _external_real)(cfg, states, dates)
     df = sales.merge(ext, on=["state_id", "date"], how="left")
 
-    print("[3/4] Engineering features")
+    print("[3/3] Engineering features")
     df = df.sort_values(["id", "date"]).reset_index(drop=True)
     df["time_idx"] = (df["date"] - df["date"].min()).dt.days.astype(int)
     df["dow"] = df["date"].dt.dayofweek
@@ -319,7 +347,7 @@ def build_master_table(cfg: Config) -> tuple[pd.DataFrame, dict]:
     df["weekofyear"] = df["date"].dt.isocalendar().week.astype(int)
     df["is_weekend"] = (df["dow"] >= 5).astype(int)
     df["days_to_month_end"] = df["date"].dt.days_in_month - df["dom"]
-    df["log_price"] = np.log(df["sell_price"].fillna(df["sell_price"].median()))
+    df["log_price"] = np.log(df["sell_price"])
     df["price_rel_28"] = df["sell_price"] / df.groupby("id")["sell_price"].transform(
         lambda s: s.rolling(28, min_periods=1).mean()) - 1
     g = df.groupby("id")["sales"]
@@ -327,37 +355,84 @@ def build_master_table(cfg: Config) -> tuple[pd.DataFrame, dict]:
     df["roll_mean_28"] = g.transform(lambda s: s.rolling(28, min_periods=1).mean())
     df["roll_std_28"] = g.transform(lambda s: s.rolling(28, min_periods=2).std())
 
-    # ---- chronological split points (single forecast origin per split) ----
-    H = cfg.prediction_length
-    max_idx = int(df["time_idx"].max())
-    split = {
-        "train_cut": max_idx - 2 * H,      # last time_idx a TRAINING decoder may touch
-        "val_cut": max_idx - H,            # validation decoder = (train_cut, val_cut]
-        "max_idx": max_idx,                # test decoder = (val_cut, max_idx]
-    }
-    train_end = df.loc[df["time_idx"] == split["train_cut"], "date"].iloc[0]
-    split["train_end_date"] = train_end
-
-    print("[4/4] Fitting train-window-only helper models (XGBoost elasticity, LSTM anomaly)")
-    if {"anom_tmean", "clim_tmean"} <= set(df.columns):
-        df = df.merge(_weather_multiplier(df, train_end, cfg.seed),
-                      on=["state_id", "cat_id", "date"], how="left")
-    df = df.merge(_lstm_anomaly(df, train_end, cfg.seed), on=["store_id", "dept_id", "date"],
-                  how="left")
-
-    # ---- corroboration gate across whichever news sources are present ----
     z_cols = [c for c in ("epu_z", "gpr_z", "gdelt_tone_z") if c in df]
     if z_cols:
         gate = news_signals.corroboration_gate(df[z_cols].fillna(0), cfg.gate_z_threshold,
                                                cfg.gate_min_sources)
         df = pd.concat([df, gate], axis=1)
 
-    # ---- final hygiene: TFT does not accept NaN in reals ----
-    for c in FEATURE_REGISTRY:
-        if c in df:
-            df[c] = df[c].astype(float).replace([np.inf, -np.inf], np.nan)
-            df[c] = df.groupby("id")[c].transform(lambda s: s.ffill().bfill()).fillna(0.0)
+    df = _hygiene(df, list(FEATURE_REGISTRY))
     for c in STATIC_CATEGORICALS + KNOWN_CATEGORICALS + ["id"]:
         df[c] = df[c].astype(str)
     df["sales"] = df["sales"].astype(float)
-    return df, split
+    return df, make_origins(df, cfg), sel_audit
+
+
+def make_origins(df: pd.DataFrame, cfg: Config) -> list[dict]:
+    """Non-overlapping H-day test windows ending at the last date, oldest first.
+
+    For each origin: training decoders end at train_cut, validation decoder is
+    (train_cut, val_cut], test decoder is (val_cut, test_end]. val_cut is the
+    forecast origin -- the last day whose sales are observed.
+    """
+    H, max_idx, d0 = cfg.prediction_length, int(df["time_idx"].max()), df["date"].min()
+    day = lambda i: (d0 + pd.Timedelta(days=int(i))).date()
+    out = []
+    for k in range(cfg.n_origins):
+        val_cut = max_idx - (k + 1) * H
+        o = {"train_cut": val_cut - H, "val_cut": val_cut, "test_end": val_cut + H,
+             "previously_evaluated": k == 0}
+        o.update({"train_end_date": pd.Timestamp(day(o["train_cut"])),
+                  "origin_date": str(day(val_cut)),
+                  "val_window": f"{day(o['train_cut'] + 1)} to {day(val_cut)}",
+                  "test_window": f"{day(val_cut + 1)} to {day(o['test_end'])}"})
+        out.append(o)
+    out = out[::-1]
+    for i, o in enumerate(out, start=1):
+        o["k"] = i
+        o["name"] = f"O{i}"
+    return out
+
+
+HELPER_COLS = ["wx_mult_obs", "wx_mult_clim", "anomaly_score", "anomaly_flag"]
+
+
+def attach_helpers(base: pd.DataFrame, o: dict, cfg: Config) -> tuple[pd.DataFrame, dict]:
+    """Fit both helper models on this origin's training window and attach their features."""
+    train_end = o["train_end_date"]
+    df = base.drop(columns=[c for c in HELPER_COLS if c in base]).copy()
+    audit = {"origin": o["name"], "train_end": str(train_end.date()),
+             "origin_date": o["origin_date"], "val_window": o["val_window"],
+             "test_window": o["test_window"]}
+    if {"anom_tmean", "clim_tmean"} <= set(df.columns):
+        wx, a = _weather_multiplier(df, train_end, cfg.seed)
+        df = df.merge(wx, on=["state_id", "cat_id", "date"], how="left"); audit.update(a)
+    an, a = _lstm_anomaly(df, train_end, cfg.seed)
+    df = df.merge(an, on=["store_id", "dept_id", "date"], how="left"); audit.update(a)
+    df = _hygiene(df, HELPER_COLS)
+    df = df.sort_values(["id", "date"]).reset_index(drop=True)
+    # hard checks: no helper model may have seen a date after this origin's train cut
+    for key in ("xgb_elasticity_last_training_date", "lstm_last_training_window_end",
+                "lstm_scaling_and_error_stats_until"):
+        if key in audit:
+            assert pd.Timestamp(audit[key]) <= train_end, f"leak: {key}={audit[key]} > {train_end}"
+    audit["helper_checks"] = "pass"
+    return df, audit
+
+
+def price_audit(base: pd.DataFrame, origins: list[dict]) -> pd.DataFrame:
+    """How often does the planned price inside a test window differ from the
+    price observed at the forecast origin? Measures what 'price known' assumes."""
+    rows = []
+    for o in origins:
+        p0 = base.loc[base["time_idx"] == o["val_cut"]].set_index("id")["sell_price"]
+        te = base[(base["time_idx"] > o["val_cut"]) & (base["time_idx"] <= o["test_end"])]
+        ref = te["id"].map(p0).to_numpy()
+        cur = te["sell_price"].to_numpy()
+        changed = ~np.isclose(cur, ref, rtol=1e-6, atol=1e-6)
+        per_series = pd.Series(changed, index=te.index).groupby(te["id"].to_numpy()).any()
+        rows.append({"origin": o["name"], "test_window": o["test_window"],
+                     "item_days_price_changed_pct": 100 * changed.mean(),
+                     "series_with_any_change_pct": 100 * per_series.mean(),
+                     "mean_abs_log_change": float(np.mean(np.abs(np.log(cur / ref))))})
+    return pd.DataFrame(rows)

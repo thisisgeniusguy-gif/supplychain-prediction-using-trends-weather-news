@@ -14,4 +14,6 @@ holidays>=0.50        # offline fallback for Nager.Date (also covers India: coun
 # optional: GDELT via BigQuery instead of raw files
 # google-cloud-bigquery>=3.11
 # google-cloud-bigquery-storage
-kaggle>=1.7.4
+# optional: local M5 download (preinstalled on Colab) and offline tests
+# kaggle>=1.7.4
+# pytest>=8
